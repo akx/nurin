@@ -6,10 +6,12 @@ import pytest
 from click.testing import CliRunner
 
 from nurin.__about__ import __version__
+from nurin.checks.loss import measure_loss, parse_ping_output
 from nurin.checks.speed import measure_download_speed
 from nurin.cli import cli
+from nurin.event_log import loss_event
 from nurin.models.config import Config
-from nurin.models.result import CheckResult, SpeedResult
+from nurin.models.result import CheckResult, LossResult, SpeedResult
 from nurin.models.target import URLTarget
 from nurin.run import run
 
@@ -378,3 +380,308 @@ def test_speed_test_cli(runner: CliRunner, http_server, tmp_path: Path) -> None:
     assert speed["success"] is True
     assert speed["bytes"] == 65536
     assert speed["mbit_per_second"] > 0
+
+
+LINUX_PARTIAL_LOSS = """\
+PING 10.20.192.1 (10.20.192.1) 56(84) bytes of data.
+64 bytes from 10.20.192.1: icmp_seq=1 ttl=254 time=2.71 ms
+
+--- 10.20.192.1 ping statistics ---
+50 packets transmitted, 44 received, 12% packet loss, time 9874ms
+rtt min/avg/max/mdev = 2.705/15.350/27.583/7.717 ms
+"""
+
+LINUX_TOTAL_LOSS = """\
+PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.
+
+--- 192.0.2.1 ping statistics ---
+20 packets transmitted, 0 received, 100% packet loss, time 3805ms
+"""
+
+MACOS_PARTIAL_LOSS = """\
+PING 1.1.1.1 (1.1.1.1): 56 data bytes
+
+--- 1.1.1.1 ping statistics ---
+20 packets transmitted, 19 packets received, 5.0% packet loss
+round-trip min/avg/max/stddev = 9.310/21.021/29.586/7.089 ms
+"""
+
+
+def test_parse_ping_output_partial_loss() -> None:
+    result = parse_ping_output("10.20.192.1", LINUX_PARTIAL_LOSS)
+    assert result == LossResult(
+        host="10.20.192.1",
+        sent=50,
+        received=44,
+        rtt_min_ms=2.705,
+        rtt_avg_ms=15.35,
+        rtt_max_ms=27.583,
+        rtt_mdev_ms=7.717,
+    )
+    assert result.loss_pct == 12.0
+
+
+def test_parse_ping_output_total_loss() -> None:
+    result = parse_ping_output("192.0.2.1", LINUX_TOTAL_LOSS)
+    assert result is not None
+    assert (result.sent, result.received, result.loss_pct) == (20, 0, 100.0)
+    assert result.rtt_avg_ms is None  # no replies, no round-trip times
+    assert result.error is None  # total loss is a measurement, not a failure
+
+
+def test_parse_ping_output_macos() -> None:
+    result = parse_ping_output("1.1.1.1", MACOS_PARTIAL_LOSS)
+    assert result is not None
+    assert (result.sent, result.received, result.loss_pct) == (20, 19, 5.0)
+    assert result.rtt_max_ms == 29.586
+
+
+def test_parse_ping_output_no_summary() -> None:
+    assert parse_ping_output("nope.invalid", "ping: nope.invalid: Name or service not known\n") is None
+
+
+def test_loss_event() -> None:
+    result = parse_ping_output("10.20.192.1", LINUX_PARTIAL_LOSS)
+    assert result is not None
+    assert loss_event(result, 1_000_000.0) == {
+        "type": "loss",
+        "ts": "1970-01-12T13:46:40.000+00:00",
+        "epoch": 1000000.0,
+        "target": "ping:10.20.192.1",
+        "sent": 50,
+        "received": 44,
+        "loss_pct": 12.0,
+        "rtt_min_ms": 2.705,
+        "rtt_avg_ms": 15.35,
+        "rtt_max_ms": 27.583,
+        "rtt_mdev_ms": 7.717,
+        "error": None,
+    }
+
+
+def test_loss_event_unmeasurable() -> None:
+    event = loss_event(LossResult(host="nope.invalid", sent=0, received=0, error="Name or service not known"), 0.0)
+    assert event["loss_pct"] is None  # not 100: nothing was lost, nothing was sent
+    assert event["error"] == "Name or service not known"
+
+
+def _run_with_loss(
+    monkeypatch: pytest.MonkeyPatch,
+    event_log: Path,
+    successes: list[bool],
+    **config_kwargs,
+) -> tuple[list[dict], list[tuple[str, int]]]:
+    """Run one check per entry in `successes`, return the events logged and the bursts sent."""
+    results = iter(successes)
+    bursts: list[tuple[str, int]] = []
+
+    def fake_check_url(url_target, timeout=10):
+        return CheckResult(target=url_target, timeout=timeout, duration=0.125, success=next(results))
+
+    def fake_measure_loss(host, *, count):
+        bursts.append((host, count))
+        return LossResult(host=host, sent=count, received=count - 1, rtt_avg_ms=10.0)
+
+    clock = itertools.count(1_000_000, 10)
+    monkeypatch.setattr("nurin.run.check_url", fake_check_url)
+    monkeypatch.setattr("nurin.run.measure_loss", fake_measure_loss)
+    monkeypatch.setattr("nurin.run.now_epoch", lambda: float(next(clock)))
+    run(
+        Config(
+            down_actions=[],
+            down_check_interval=0,
+            event_log=event_log,
+            max_cycles=len(successes),
+            regular_check_interval=0,
+            targets=[TARGET],
+            up_actions=[],
+            **config_kwargs,
+        ),
+    )
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    return events, bursts
+
+
+def test_loss_off_without_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events, bursts = _run_with_loss(monkeypatch, tmp_path / "events.jsonl", [True, True])
+    assert not bursts
+    assert [e["type"] for e in events] == ["start", "stop"]
+
+
+def test_loss_event_per_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events, bursts = _run_with_loss(
+        monkeypatch,
+        tmp_path / "events.jsonl",
+        [True],
+        loss_targets=["10.20.192.1", "1.1.1.1"],
+        loss_count=10,
+        loss_interval=0,
+    )
+    assert sorted(bursts) == [("1.1.1.1", 10), ("10.20.192.1", 10)]
+    assert [e["type"] for e in events] == ["start", "loss", "loss", "stop"]
+    # Written in the order given, with the burst's start time on both.
+    assert [e["target"] for e in events[1:3]] == ["ping:10.20.192.1", "ping:1.1.1.1"]
+    assert events[1]["epoch"] == events[2]["epoch"]
+    assert events[1]["loss_pct"] == 10.0
+
+
+def test_loss_measured_during_outage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unlike speed tests, loss is measured mid-outage too: that is when it matters most.
+    events, bursts = _run_with_loss(
+        monkeypatch,
+        tmp_path / "events.jsonl",
+        [False, False, True],
+        down_count=99,
+        loss_targets=["1.1.1.1"],
+        loss_interval=0,
+    )
+    assert len(bursts) == 3
+    assert [e["type"] for e in events] == ["start", "down", "loss", "loss", "up", "loss", "stop"]
+
+
+def test_loss_interval_is_respected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events, bursts = _run_with_loss(
+        monkeypatch,
+        tmp_path / "events.jsonl",
+        [True] * 4,
+        loss_targets=["1.1.1.1"],
+        loss_interval=3600,
+    )
+    assert len(bursts) == 1  # only the baseline burst is due
+    assert [e["type"] for e in events] == ["start", "loss", "stop"]
+
+
+def test_measure_loss_localhost() -> None:
+    result = measure_loss("127.0.0.1", count=3)
+    assert result.error is None
+    assert (result.sent, result.received, result.loss_pct) == (3, 3, 0.0)
+    assert result.rtt_avg_ms is not None
+
+
+def test_measure_loss_unresolvable() -> None:
+    result = measure_loss("nope.invalid", count=1)
+    assert result.error
+    assert result.sent == 0
+
+
+def test_loss_cli(runner: CliRunner, tmp_path: Path) -> None:
+    event_log = tmp_path / "cli-events.jsonl"
+    result = runner.invoke(
+        cli,
+        [
+            "run",
+            "--max-cycles=1",
+            "--regular-check-interval=0",
+            "--ping-target=localhost",
+            "--loss-target=127.0.0.1",
+            "--loss-count=3",
+            f"--event-log={event_log}",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    loss = next(e for e in events if e["type"] == "loss")
+    assert loss["target"] == "ping:127.0.0.1"
+    assert (loss["sent"], loss["received"], loss["loss_pct"]) == (3, 3, 0.0)
+
+
+def _run_with_actions(
+    monkeypatch: pytest.MonkeyPatch,
+    event_log: Path,
+    successes: list[bool],
+    **config_kwargs,
+) -> tuple[list[dict], list[list[str]]]:
+    """Run one check per entry in `successes`, return the events logged and the action lists run."""
+    results = iter(successes)
+    ran: list[list[str]] = []
+
+    def fake_check_url(url_target, timeout=10):
+        return CheckResult(target=url_target, timeout=timeout, duration=0.125, success=next(results))
+
+    clock = itertools.count(1_000_000, 10)
+    monkeypatch.setattr("nurin.run.check_url", fake_check_url)
+
+    def fake_run_action_list(actions):
+        if actions:  # recovery runs the (empty) up actions too
+            ran.append(list(actions))
+
+    monkeypatch.setattr("nurin.run.run_action_list", fake_run_action_list)
+    monkeypatch.setattr("nurin.run.now_epoch", lambda: float(next(clock)))
+    run(
+        Config(
+            down_actions=["cycle-wan"],
+            down_check_interval=0,
+            down_count=1,
+            event_log=event_log,
+            max_cycles=len(successes),
+            regular_check_interval=0,
+            reset_after_down_action=True,
+            targets=[TARGET],
+            up_actions=[],
+            **config_kwargs,
+        ),
+    )
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    return events, ran
+
+
+def test_escalation_sequence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # escalate-after 2: two WAN cycles, then the modem, then two more, then the modem again.
+    events, ran = _run_with_actions(
+        monkeypatch,
+        tmp_path / "events.jsonl",
+        [False] * 6 + [True],
+        escalate_actions=["cycle-modem"],
+        escalate_after=2,
+    )
+    assert ran == [["cycle-wan"], ["cycle-wan"], ["cycle-modem"]] * 2
+    actions = [e for e in events if e["type"] == "action"]
+    assert [a["kind"] for a in actions] == ["down", "down", "escalate"] * 2
+    assert actions[2]["commands"] == ["cycle-modem"]
+    up = next(e for e in events if e["type"] == "up")
+    assert up["down_actions"] == 6  # both kinds
+
+
+def test_escalation_starts_over_each_outage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _events, ran = _run_with_actions(
+        monkeypatch,
+        tmp_path / "events.jsonl",
+        [False, False, True, False, False, False, True],
+        escalate_actions=["cycle-modem"],
+        escalate_after=2,
+    )
+    # The first outage never got as far as escalating; the second counts from zero.
+    assert ran == [["cycle-wan"], ["cycle-wan"], ["cycle-wan"], ["cycle-wan"], ["cycle-modem"]]
+
+
+def test_no_escalation_without_escalate_actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events, ran = _run_with_actions(monkeypatch, tmp_path / "events.jsonl", [False] * 5 + [True], escalate_after=1)
+    assert ran == [["cycle-wan"]] * 5
+    assert {e["kind"] for e in events if e["type"] == "action"} == {"down"}
+
+
+def test_escalation_cli(runner: CliRunner, tmp_path: Path) -> None:
+    marker = tmp_path / "escalated"
+    event_log = tmp_path / "cli-events.jsonl"
+    result = runner.invoke(
+        cli,
+        [
+            "run",
+            "--max-cycles=2",
+            "--regular-check-interval=0",
+            "--down-check-interval=0",
+            "--down-count=1",
+            "--reset-after-down-action",
+            "--url-target=http://nope.invalid/",
+            "--down-action=true",
+            f"--escalate-action=touch {marker}",
+            "--escalate-after=1",
+            f"--event-log={event_log}",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0
+    assert marker.exists()
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    assert [e["kind"] for e in events if e["type"] == "action"] == ["down", "escalate"]

@@ -8,7 +8,7 @@ from typing import Any
 from nurin.__about__ import __version__
 from nurin.models.config import Config
 from nurin.models.outage import Outage
-from nurin.models.result import SpeedResult
+from nurin.models.result import LossResult, SpeedResult
 from nurin.models.target import Target
 
 log = logging.getLogger(__name__)
@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 #   {"type": "up",    ...}  connectivity back; a self-contained record of the outage
 #   {"type": "start"/"stop"}  monitor lifecycle, so coverage gaps are derivable
 #   {"type": "speed", ...}  one download-speed sample (only if speed testing is on)
+#   {"type": "loss",  ...}  one ping burst to one host (only if loss targets are given)
+#   {"type": "action", ...}  down or escalate actions about to be run, mid-outage
 #
 # `gap` events are not written here: only an outside observer comparing a "stop"
 # (or a truncated log) with the next "start" can tell how long we were away.
@@ -112,6 +114,47 @@ def speed_event(result: SpeedResult, epoch: float) -> dict[str, Any]:
         # A sample cut short at the byte/time cap measures throughput; a whole
         # small file mostly measures latency, so the two are worth telling apart.
         "truncated": result.truncated,
+        "error": result.error,
+    }
+
+
+def action_event(kind: str, commands: list[str], epoch: float) -> dict[str, Any]:
+    """
+    Down actions (or escalate actions, which stand in for some of them) being run.
+
+    The matching `up` event's `down_actions` counts both kinds; these say when
+    each one happened, and which.
+    """
+    return {
+        "type": "action",
+        **stamp(epoch),
+        "kind": kind,
+        "commands": commands,
+    }
+
+
+def loss_event(result: LossResult, epoch: float) -> dict[str, Any]:
+    """
+    One ping burst to one host, timestamped at the moment the burst started.
+    """
+    measured = result.error is None
+
+    def ms(value: float | None) -> float | None:
+        return round(value, 3) if value is not None else None
+
+    return {
+        "type": "loss",
+        **stamp(epoch),
+        "target": f"ping:{result.host}",
+        "sent": result.sent,
+        "received": result.received,
+        # None rather than 100 when nothing could be sent, so an unmeasurable
+        # burst is not mistaken for total loss.
+        "loss_pct": round(result.loss_pct, 2) if measured else None,
+        "rtt_min_ms": ms(result.rtt_min_ms),
+        "rtt_avg_ms": ms(result.rtt_avg_ms),
+        "rtt_max_ms": ms(result.rtt_max_ms),
+        "rtt_mdev_ms": ms(result.rtt_mdev_ms),
         "error": result.error,
     }
 

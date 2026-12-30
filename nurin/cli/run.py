@@ -73,6 +73,24 @@ log = logging.getLogger(__name__)
     ),
 )
 @click.option(
+    "-ea",
+    "--escalate-action",
+    "escalate_actions",
+    multiple=True,
+    default=[],
+    help=(
+        "Shell command to run instead of the down actions once --escalate-after of them have not helped "
+        "within one outage (e.g. power-cycling the modem); can be specified multiple times."
+    ),
+)
+@click.option(
+    "--escalate-after",
+    default=3,
+    type=click.IntRange(min=1),
+    help="Number of down actions in one outage before the next one is an escalate action (and again after as many more).",
+    metavar="NUM",
+)
+@click.option(
     "--reset-after-down-action/--no-reset-after-down-action",
     default=False,
     help="Reset down count after running down actions?",
@@ -129,6 +147,34 @@ log = logging.getLogger(__name__)
     metavar="BYTES",
 )
 @click.option(
+    "-l",
+    "--loss-target",
+    "loss_targets",
+    multiple=True,
+    default=[],
+    help=(
+        "Periodically send a burst of pings to this host and log the packet loss and round-trip times; "
+        "can be specified multiple times, and all of them are measured each time. These are only measured, "
+        "never used to decide whether the connection is up. Loss measurement is off unless at least one is given."
+    ),
+    metavar="IP/HOST",
+)
+@click.option(
+    "-li",
+    "--loss-interval",
+    default=60,
+    type=float,
+    help="How often to measure packet loss (seconds); a floor, since bursts only happen between checks.",
+    metavar="SECONDS",
+)
+@click.option(
+    "--loss-count",
+    default=20,
+    type=click.IntRange(min=1),
+    help="Number of pings in each packet loss burst (sent 0.2 s apart).",
+    metavar="NUM",
+)
+@click.option(
     "-e",
     "--event-log",
     default=None,
@@ -141,7 +187,12 @@ def run(
     down_actions: tuple[str, ...],
     down_check_interval: int,
     down_count: int,
+    escalate_actions: tuple[str, ...],
+    escalate_after: int,
     event_log: Path | None,
+    loss_targets: tuple[str, ...],
+    loss_interval: float,
+    loss_count: int,
     ping_targets: tuple[str, ...],
     url_targets: tuple[str, ...],
     regular_check_interval: int,
@@ -164,7 +215,12 @@ def run(
         down_actions=list(down_actions),
         down_check_interval=down_check_interval,
         down_count=down_count,
+        escalate_actions=list(escalate_actions),
+        escalate_after=escalate_after,
         event_log=event_log,
+        loss_targets=list(loss_targets),
+        loss_interval=loss_interval,
+        loss_count=loss_count,
         targets=targets,
         regular_check_interval=regular_check_interval,
         reset_after_down_action=reset_after_down_action,

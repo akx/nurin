@@ -2,12 +2,16 @@ import logging
 import random
 import subprocess
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
+from nurin.checks.loss import measure_loss
 from nurin.checks.ping import ping
 from nurin.checks.speed import measure_download_speed
 from nurin.checks.url import check_url
 from nurin.event_log import (
+    action_event,
     down_event,
+    loss_event,
     speed_event,
     start_event,
     stop_event,
@@ -50,13 +54,21 @@ def run(
                     state.down_check_counter,
                     config.down_count,
                 )
+                if should_escalate(config, state):
+                    kind, actions = "escalate", config.escalate_actions
+                    log.info("Down actions have not helped, escalating")
+                else:
+                    kind, actions = "down", config.down_actions
                 if state.outage:
                     state.outage.down_actions += 1
-                run_action_list(config.down_actions)
+                if actions:
+                    write_event(config, action_event(kind, actions, now_epoch()))
+                run_action_list(actions)
                 if config.reset_after_down_action:
                     state.down_check_counter = 0
                 state.up_actions_primed = True
             maybe_run_speed_test(config, state)
+            maybe_run_loss_measurement(config, state)
     except KeyboardInterrupt:
         log.info("Interrupted by user, exiting")
         stop_reason = "interrupted"
@@ -66,6 +78,19 @@ def run(
         close_outage(config, state, state.outage.last_failure_epoch, "monitor_gone", end_estimated=True)
     write_event(config, stop_event(now_epoch(), stop_reason))
     log.info("Exiting after %d cycles", state.cycles)
+
+
+def should_escalate(config: Config, state: State) -> bool:
+    """
+    Whether the down actions about to run should be the escalate actions instead.
+
+    With escalate-after N, every (N+1)th action of an outage escalates: N down
+    actions get their chance, then the heavy one, then N more, and so on. The
+    count lives on the outage, so each new outage starts over from the light end.
+    """
+    if not (config.escalate_actions and state.outage):
+        return False
+    return (state.outage.down_actions + 1) % (config.escalate_after + 1) == 0
 
 
 def close_outage(
@@ -154,6 +179,31 @@ def maybe_run_speed_test(config: Config, state: State) -> None:
     # come due again.
     state.next_speed_test_epoch = now_epoch() + config.speed_test_interval
     write_event(config, speed_event(result, now))
+
+
+def maybe_run_loss_measurement(config: Config, state: State) -> None:
+    """
+    Send a burst of pings to every loss target if one is due.
+
+    Unlike speed tests, this also runs mid-outage: how much is getting through
+    while things are broken is exactly what we want to know. The hosts are
+    pinged in parallel, so a burst takes about as long however many there are.
+    """
+    if not config.loss_targets:
+        return
+    now = now_epoch()
+    if state.next_loss_epoch is not None and now < state.next_loss_epoch:
+        return
+    with ThreadPoolExecutor(max_workers=len(config.loss_targets)) as executor:
+        results = list(
+            executor.map(
+                lambda host: measure_loss(host, count=config.loss_count),
+                config.loss_targets,
+            ),
+        )
+    state.next_loss_epoch = now_epoch() + config.loss_interval
+    for result in results:
+        write_event(config, loss_event(result, now))
 
 
 def run_action_list(action_list: list[str]) -> None:

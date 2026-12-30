@@ -54,3 +54,28 @@ class SpeedResult:
     @property
     def mbit_per_second(self) -> float:
         return self.bytes_per_second * 8 / 1_000_000
+
+
+@dataclasses.dataclass(frozen=True)
+class LossResult:
+    """
+    One burst of pings to a host: how many of them came back, and how fast.
+
+    `error` is set when the burst could not be measured at all (as opposed to
+    every ping being lost, which is a perfectly good 100% measurement).
+    """
+
+    host: str
+    sent: int
+    received: int
+    rtt_min_ms: float | None = None
+    rtt_avg_ms: float | None = None
+    rtt_max_ms: float | None = None
+    rtt_mdev_ms: float | None = None
+    error: str | None = None
+
+    @property
+    def loss_pct(self) -> float:
+        if not self.sent:
+            return 100.0
+        return 100.0 * (self.sent - self.received) / self.sent

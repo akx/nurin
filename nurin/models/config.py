@@ -17,6 +17,16 @@ class Config:
     down_check_interval: int = 5
     down_count: int = 3
     event_log: Path | None = None
+    # Heavier actions (say, power-cycling the modem) that take the place of every
+    # (escalate_after + 1)th down action within one outage; off unless given.
+    escalate_actions: list[str] = dataclasses.field(default_factory=list)
+    escalate_after: int = 3
+    # Packet loss bursts; off unless there is at least one host to ping. These are
+    # measured only, never used to decide up/down, so a hop that deprioritizes
+    # ICMP can be watched without it triggering down actions.
+    loss_targets: list[str] = dataclasses.field(default_factory=list)
+    loss_interval: float = 60
+    loss_count: int = 20
     max_cycles: int | None = None
     targets: list[Target] = dataclasses.field(default_factory=list)
     regular_check_interval: int = 30
