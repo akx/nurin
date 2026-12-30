@@ -6,3 +6,5 @@
 dist
 justfile.local
 uv.lock
+/raw-journalctl
+/raw-events
